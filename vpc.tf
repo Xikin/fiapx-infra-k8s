@@ -1,0 +1,75 @@
+# Sem NAT Gateway (~US$ 1/dia): nós e load balancers nas subnets públicas; as
+# privadas (RDS do fiapx-infra-db) não saem da VPC.
+resource "aws_vpc" "this" {
+  #checkov:skip=CKV2_AWS_11:Flow logs exigem uma role de entrega, que a LabRole não deixa criar; o tráfego que importa já é filtrado por SG e NetworkPolicy.
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+
+  tags = { Name = "${local.name}-vpc" }
+}
+
+resource "aws_internet_gateway" "this" {
+  vpc_id = aws_vpc.this.id
+  tags   = { Name = "${local.name}-igw" }
+}
+
+resource "aws_subnet" "public" {
+  #checkov:skip=CKV_AWS_130:Nós do EKS sem NAT precisam de IP público para puxar imagens e falar com S3 e ECR.
+  for_each = { for idx, az in var.azs : az => idx }
+
+  vpc_id                  = aws_vpc.this.id
+  availability_zone       = each.key
+  cidr_block              = cidrsubnet(var.vpc_cidr, 4, each.value)
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name                     = "${local.name}-public-${each.key}"
+    "kubernetes.io/role/elb" = "1"
+  }
+}
+
+resource "aws_subnet" "private" {
+  for_each = { for idx, az in var.azs : az => idx }
+
+  vpc_id            = aws_vpc.this.id
+  availability_zone = each.key
+  cidr_block        = cidrsubnet(var.vpc_cidr, 4, each.value + length(var.azs))
+
+  tags = { Name = "${local.name}-private-${each.key}" }
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.this.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.this.id
+  }
+
+  tags = { Name = "${local.name}-public-rt" }
+}
+
+resource "aws_route_table_association" "public" {
+  for_each = aws_subnet.public
+
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.public.id
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.this.id
+  tags   = { Name = "${local.name}-private-rt" }
+}
+
+resource "aws_route_table_association" "private" {
+  for_each = aws_subnet.private
+
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.private.id
+}
+
+# O SG padrão da VPC fica sem regras: nada usa ele por engano.
+resource "aws_default_security_group" "this" {
+  vpc_id = aws_vpc.this.id
+}

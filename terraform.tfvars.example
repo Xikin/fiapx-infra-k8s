@@ -1,0 +1,13 @@
+region      = "us-east-1"
+project     = "fiapx"
+environment = "prod"
+
+vpc_cidr = "10.0.0.0/16"
+azs      = ["us-east-1a", "us-east-1b"]
+
+kubernetes_version = "1.34"
+lab_role_name      = "LabRole"
+
+node_instance_types = ["t3.medium"]
+node_min_size       = 2
+node_max_size       = 4
