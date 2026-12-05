@@ -1,0 +1,252 @@
+# RabbitMQ e Redis do FIAP X, só com TLS. Os Secrets (rabbitmq, redis e
+# plataforma-tls) são criados pelo deploy a partir do SSM, nunca versionados.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: plataforma
+---
+# A partir do EKS 1.30 nenhum StorageClass vem como padrão; o volume do RabbitMQ usa este.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: 'true'
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: 'true'
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+  namespace: plataforma
+data:
+  enabled_plugins: |
+    [].
+  rabbitmq.conf: |
+    listeners.tcp = none
+    listeners.ssl.default = 5671
+    ssl_options.cacertfile = /etc/rabbitmq/tls/ca.crt
+    ssl_options.certfile = /etc/rabbitmq/tls/tls.crt
+    ssl_options.keyfile = /etc/rabbitmq/tls/tls.key
+    ssl_options.verify = verify_none
+    ssl_options.fail_if_no_peer_cert = false
+    ssl_options.versions.1 = tlsv1.3
+    ssl_options.versions.2 = tlsv1.2
+    loopback_users.guest = true
+    # O prazo total do worker (fiapx-video-processor) fica abaixo deste limite.
+    consumer_timeout = 1800000
+    vm_memory_high_watermark.relative = 0.6
+    disk_free_limit.absolute = 256MB
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  namespace: plataforma
+spec:
+  selector:
+    app: rabbitmq
+  ports:
+    - name: amqps
+      port: 5671
+      targetPort: amqps
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  namespace: plataforma
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rabbitmq
+  template:
+    metadata:
+      labels:
+        app: rabbitmq
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 999
+        runAsUser: 999
+        runAsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4.1-alpine
+          ports:
+            - name: amqps
+              containerPort: 5671
+          env:
+            - name: RABBITMQ_DEFAULT_USER
+              value: fiapx
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef: { name: rabbitmq, key: senha }
+            - name: RABBITMQ_ERLANG_COOKIE
+              valueFrom:
+                secretKeyRef: { name: rabbitmq, key: cookie }
+            - name: RABBITMQ_NODENAME
+              value: rabbit@localhost
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits: { cpu: 500m, memory: 768Mi }
+          readinessProbe:
+            exec:
+              command: ['rabbitmq-diagnostics', '-q', 'check_running']
+            initialDelaySeconds: 20
+            periodSeconds: 15
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ['rabbitmq-diagnostics', '-q', 'ping']
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 15
+          volumeMounts:
+            - { name: dados, mountPath: /var/lib/rabbitmq }
+            - { name: config, mountPath: /etc/rabbitmq/rabbitmq.conf, subPath: rabbitmq.conf }
+            - { name: config, mountPath: /etc/rabbitmq/enabled_plugins, subPath: enabled_plugins }
+            - { name: tls, mountPath: /etc/rabbitmq/tls, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: rabbitmq-config
+        - name: tls
+          secret:
+            secretName: plataforma-tls
+            defaultMode: 0440
+  volumeClaimTemplates:
+    - metadata:
+        name: dados
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: plataforma
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: rediss
+      port: 6379
+      targetPort: rediss
+---
+# Cache sem persistência: se o pod reinicia, a API só volta a consultar o banco.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: plataforma
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          args:
+            - --port
+            - '0'
+            - --tls-port
+            - '6379'
+            - --tls-cert-file
+            - /tls/tls.crt
+            - --tls-key-file
+            - /tls/tls.key
+            - --tls-ca-cert-file
+            - /tls/ca.crt
+            - --tls-auth-clients
+            - 'no'
+            - --requirepass
+            - $(REDIS_PASSWORD)
+            - --save
+            - ''
+            - --maxmemory
+            - 64mb
+            - --maxmemory-policy
+            - allkeys-lru
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: redis, key: senha }
+          ports:
+            - name: rediss
+              containerPort: 6379
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          readinessProbe:
+            tcpSocket:
+              port: rediss
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: rediss
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: dados, mountPath: /data }
+      volumes:
+        - name: tls
+          secret:
+            secretName: plataforma-tls
+            defaultMode: 0440
+        - name: dados
+          emptyDir: {}
+---
+# Só os pods do namespace fiapx (API e worker) falam com o broker e o cache.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: somente-aplicacoes
+  namespace: plataforma
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: fiapx
+      ports:
+        - port: 5671
+        - port: 6379

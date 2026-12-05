@@ -1,0 +1,103 @@
+name: Deploy
+
+# Cria a rede, o EKS, o bucket e o RabbitMQ e o Redis com TLS (AWS Academy). Roda
+# no merge em main e sob demanda; sem as credenciais do lab, é pulado com um aviso.
+# É o primeiro deploy do projeto: os outros repositórios leem o que ele publica no SSM.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      destroy:
+        description: 'Destruir a stack em vez de aplicar'
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  TF_VAR_environment: prod
+
+jobs:
+  deploy:
+    name: Terraform apply e plataforma (prod)
+    runs-on: ubuntu-latest
+    environment:
+      name: prod
+    steps:
+      - name: Conferir credenciais
+        id: credenciais
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$TF_STATE_BUCKET" ]; then
+            echo "::warning::AWS_ACCESS_KEY_ID ou TF_STATE_BUCKET não cadastrados: deploy pulado."
+            echo "ativo=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ativo=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.credenciais.outputs.ativo == 'true'
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        if: steps.credenciais.outputs.ativo == 'true'
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Credenciais do lab ainda valem
+        if: steps.credenciais.outputs.ativo == 'true'
+        run: |
+          aws sts get-caller-identity >/dev/null || {
+            echo "::error::Credenciais expiradas. Atualize os secrets com AWS Details → AWS CLI do Learner Lab (valem 4 h)."
+            exit 1
+          }
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.credenciais.outputs.ativo == 'true'
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - name: Terraform init
+        if: steps.credenciais.outputs.ativo == 'true'
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="key=infra-k8s/${TF_VAR_environment}/terraform.tfstate"
+      - name: Terraform apply
+        if: steps.credenciais.outputs.ativo == 'true' && !inputs.destroy
+        run: terraform apply -input=false -auto-approve
+      - name: RabbitMQ e Redis no cluster
+        if: steps.credenciais.outputs.ativo == 'true' && !inputs.destroy
+        run: |
+          set -euo pipefail
+          ler() { aws ssm get-parameter --with-decryption --name "/fiapx/${TF_VAR_environment}/$1" --query Parameter.Value --output text; }
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$(terraform output -raw cluster_name)"
+          kubectl apply -f plataforma/plataforma.yaml
+          d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+          ler plataforma/tls_ca_crt > "$d/ca.crt"; ler plataforma/tls_crt > "$d/tls.crt"; ler plataforma/tls_key > "$d/tls.key"
+          kubectl -n plataforma create secret generic plataforma-tls \
+            --from-file="$d/ca.crt" --from-file="$d/tls.crt" --from-file="$d/tls.key" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n plataforma create secret generic rabbitmq \
+            --from-literal=senha="$(ler plataforma/rabbitmq_password)" \
+            --from-literal=cookie="$(ler plataforma/rabbitmq_cookie)" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n plataforma create secret generic redis \
+            --from-literal=senha="$(ler plataforma/redis_password)" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          # Um certificado renovado pelo Terraform só vale depois de reiniciar os pods.
+          kubectl -n plataforma rollout restart statefulset/rabbitmq deployment/redis
+          kubectl -n plataforma rollout status statefulset/rabbitmq --timeout=600s
+          kubectl -n plataforma rollout status deployment/redis --timeout=300s
+          echo "### Cluster \`$(terraform output -raw cluster_name)\` e plataforma no ar" >> "$GITHUB_STEP_SUMMARY"
+      - name: Terraform destroy
+        if: steps.credenciais.outputs.ativo == 'true' && inputs.destroy
+        run: terraform destroy -input=false -auto-approve
