@@ -52,7 +52,8 @@ flowchart LR
   escuta `amqps` e o Redis só `rediss`. As aplicações confiam na CA com
   `NODE_EXTRA_CA_CERTS`, sem mudar código. O bucket recusa qualquer acesso sem TLS.
 - **Só as aplicações falam com o broker e o cache:** uma NetworkPolicy no namespace `plataforma`
-  aceita conexões apenas do namespace `fiapx`.
+  aceita conexões apenas do namespace `fiapx`. Outra bloqueia o IMDS para o RabbitMQ e o Redis, que
+  assim não alcançam as credenciais da LabRole do nó; o namespace exige o Pod Security `restricted`.
 - **Senhas e chave privada:** geradas pelo Terraform e guardadas no SSM como `SecureString`. O deploy
   cria os Secrets do Kubernetes a partir delas; nada vai para o Git.
 
